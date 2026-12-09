@@ -165,6 +165,7 @@ private:
                 continue;
             }
 
+            DWORD requestFlags = (port == 443) ? WINHTTP_FLAG_SECURE : 0;
             HINTERNET hRequest = WinHttpOpenRequest(
                 hConnect,
                 L"GET",
@@ -172,7 +173,7 @@ private:
                 NULL,
                 NULL, // no referrer
                 WINHTTP_DEFAULT_ACCEPT_TYPES,
-                0
+                requestFlags
             );
 
             if (!hRequest) {

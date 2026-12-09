@@ -26,9 +26,9 @@ Last updated: 2026-10-13. This repository is the git submodule `vcam/` of LAN Ca
 - **Pitfalls found:** `HKLM/SOFTWARE/Classes` write is denied (use `HKEY_CLASSES_ROOT`); `MFCreateVirtualCamera` lives in `mfsensorgroup.dll`; Chrome/Electron apps map `LanCamFilter.dll`; the Frame Server (LocalService) cannot read the user profile; the Frame Server asks the CLSID for `IMFActivate` first.
 - **Git:** the remote URL of this submodule in the parent checkout contains a personal access token in local git config (not committed). Rotate it and use Git Credential Manager. Commit and push inside this repository first, then update the pointer in the parent.
 
-## Modified files (last iteration)
+## Modified files (last iteration, 2026-12-09)
 
-`src/lancam_mfsource.cpp` (+ `.def`, new), `src/lancam_setup.cpp`, `src/lancam_filter.cpp`, `include/config_manager.h`, `installer/lan-camera.iss` (new), `build.bat`, and all of `docs/` (new).
+`include/mjpeg_decoder.h` (enabled `WINHTTP_FLAG_SECURE` when `port == 443`), `include/shm_bridge.h` (cross-session `%ProgramData%\LanCamera\vcam_shm.bin` file-backed mapping with lock-free seqlock), `src/lancam_setup.cpp` (RGBA32->BGR24 conversion in `RunShmBridgeServer`, `Local\LanCamBridgeDaemonMutex`, `EnsureBridgeRunning()` on `lancam://`), and `src/lancam_mfsource.cpp` (prioritizes `LanCamShmReader` over `MjpegDecoder`). Rebuilt `LanCamFilter.dll`, `LanCamMfSource.dll`, `lancam-setup.exe`, and `../dist/lan-camera-setupv1.0.39.exe`.
 
 ## Next recommended task
 

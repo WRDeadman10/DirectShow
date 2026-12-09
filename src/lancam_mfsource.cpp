@@ -30,6 +30,7 @@
 
 #include "../include/config_manager.h"
 #include "../include/mjpeg_decoder.h"
+#include "../include/shm_bridge.h"
 
 #pragma comment(lib, "mfplat.lib")
 #pragma comment(lib, "mf.lib")
@@ -350,6 +351,7 @@ private:
             m_thread.join();
         }
         m_decoder.Stop();
+        m_shmReader.Close();
 
         std::lock_guard<std::mutex> lock(m_mutex);
         while (!m_tokens.empty()) {
@@ -365,6 +367,9 @@ private:
         int srcW = 0;
         int srcH = 0;
         bool loggedFirstFrame = false;
+        bool loggedFirstShmFrame = false;
+        ULONGLONG lastShmFrameIdx = 0;
+        ULONGLONG lastShmTimeMs = 0;
 
         for (;;) {
             IUnknown* pToken = NULL;
@@ -388,13 +393,29 @@ private:
             }
             nextDue = max(nextDue + kFrameDuration100ns, MFGetSystemTime() - kFrameDuration100ns);
 
-            if (m_decoder.GetLatestFrameRgb24(bgr, srcW, srcH) && !bgr.empty() && srcH > 0) {
+            bool gotShm = false;
+            if (m_shmReader.ReadLatestFrame(bgr, srcW, srcH, lastShmFrameIdx) && !bgr.empty() && srcH > 0) {
                 size_t stride = bgr.size() / (size_t)srcH;
                 if (stride >= (size_t)srcW * 3) {
                     ConvertBgrToNv12Letterbox(bgr.data(), srcW, srcH, stride, m_lastFrame);
-                    if (!loggedFirstFrame) {
-                        loggedFirstFrame = true;
-                        LanCamLog("first live frame %dx%d", srcW, srcH);
+                    lastShmTimeMs = GetTickCount64();
+                    gotShm = true;
+                    if (!loggedFirstShmFrame) {
+                        loggedFirstShmFrame = true;
+                        LanCamLog("first live frame (shm) %dx%d", srcW, srcH);
+                    }
+                }
+            }
+
+            if (!gotShm && (GetTickCount64() - lastShmTimeMs) > 2000ULL) {
+                if (m_decoder.GetLatestFrameRgb24(bgr, srcW, srcH) && !bgr.empty() && srcH > 0) {
+                    size_t stride = bgr.size() / (size_t)srcH;
+                    if (stride >= (size_t)srcW * 3) {
+                        ConvertBgrToNv12Letterbox(bgr.data(), srcW, srcH, stride, m_lastFrame);
+                        if (!loggedFirstFrame) {
+                            loggedFirstFrame = true;
+                            LanCamLog("first live frame %dx%d", srcW, srcH);
+                        }
                     }
                 }
             }
@@ -465,6 +486,7 @@ private:
     unsigned long long m_framesSent;
 
     MjpegDecoder m_decoder;
+    LanCamShmReader m_shmReader;
     std::vector<BYTE> m_lastFrame;
 };
 

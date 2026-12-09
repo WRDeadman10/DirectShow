@@ -504,12 +504,22 @@ void RegisterProtocolAndFilter(const std::wstring& exePath, const std::wstring& 
 
 // Background thread listening on 127.0.0.1:7779 for raw WebRTC frames from browser
 static void RunShmBridgeServer() {
+    HANDLE hMutex = CreateMutexW(NULL, TRUE, L"Local\\LanCamBridgeDaemonMutex");
+    if (hMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(hMutex);
+        return;
+    }
+
     WSADATA wsaData;
-    if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) return;
+    if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {
+        if (hMutex) CloseHandle(hMutex);
+        return;
+    }
 
     SOCKET listenSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (listenSock == INVALID_SOCKET) {
         WSACleanup();
+        if (hMutex) CloseHandle(hMutex);
         return;
     }
 
@@ -525,6 +535,7 @@ static void RunShmBridgeServer() {
     if (bind(listenSock, (sockaddr*)&addr, sizeof(addr)) != 0 || listen(listenSock, 1) != 0) {
         closesocket(listenSock);
         WSACleanup();
+        if (hMutex) CloseHandle(hMutex);
         return;
     }
 
@@ -538,6 +549,7 @@ static void RunShmBridgeServer() {
         // Header: uint32 width, uint32 height, uint32 dataSize
         uint32_t header[3];
         std::vector<BYTE> frameBuffer;
+        std::vector<BYTE> bgrBuffer;
 
         while (true) {
             int recvd = 0;
@@ -551,7 +563,7 @@ static void RunShmBridgeServer() {
             uint32_t height = header[1];
             uint32_t dataSize = header[2];
 
-            if (dataSize == 0 || dataSize > (1920 * 1080 * 3)) {
+            if (width == 0 || height == 0 || dataSize == 0 || dataSize > (1920 * 1080 * 4)) {
                 goto client_disconnected;
             }
 
@@ -566,7 +578,28 @@ static void RunShmBridgeServer() {
                 bytesGot += n;
             }
 
-            shmWriter.WriteFrame(width, height, frameBuffer.data(), dataSize);
+            const uint64_t pixelCount = (uint64_t)width * (uint64_t)height;
+            if ((uint64_t)dataSize == pixelCount * 4ULL) {
+                // Convert RGBA32 (browser canvas getImageData) -> BGR24
+                const uint32_t bgrSize = (uint32_t)(pixelCount * 3ULL);
+                if (bgrSize <= (1920 * 1080 * 3)) {
+                    if (bgrBuffer.size() < bgrSize) {
+                        bgrBuffer.resize(bgrSize);
+                    }
+                    const BYTE* src = frameBuffer.data();
+                    BYTE* dst = bgrBuffer.data();
+                    for (uint64_t i = 0; i < pixelCount; ++i) {
+                        dst[0] = src[2];
+                        dst[1] = src[1];
+                        dst[2] = src[0];
+                        src += 4;
+                        dst += 3;
+                    }
+                    shmWriter.WriteFrame((int)width, (int)height, bgrBuffer.data(), bgrSize);
+                }
+            } else if ((uint64_t)dataSize == pixelCount * 3ULL && dataSize <= (1920 * 1080 * 3)) {
+                shmWriter.WriteFrame((int)width, (int)height, frameBuffer.data(), dataSize);
+            }
         }
 
 client_disconnected:
@@ -575,6 +608,29 @@ client_disconnected:
 
     closesocket(listenSock);
     WSACleanup();
+    if (hMutex) CloseHandle(hMutex);
+}
+
+static void EnsureBridgeRunning(const wchar_t* exePath) {
+    HANDLE hExisting = OpenMutexW(SYNCHRONIZE, FALSE, L"Local\\LanCamBridgeDaemonMutex");
+    if (hExisting) {
+        CloseHandle(hExisting);
+        return;
+    }
+
+    std::wstring cmdLine = L"\"";
+    cmdLine += exePath;
+    cmdLine += L"\" --bridge";
+
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+    if (CreateProcessW(exePath, &cmdLine[0], NULL, NULL, FALSE, DETACHED_PROCESS | CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+    }
 }
 
 // Relaunches this exe through UAC. Returns true when the elevated copy was started.
@@ -641,6 +697,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine
         // The Windows Camera app is intentionally NOT launched: it is a UWP/Media Foundation app and cannot
         // see DirectShow virtual cameras, so it would only report "We can't find your camera".
         ParseUriAndSaveSession(cmdLine);
+        EnsureBridgeRunning(szExePath);
         return 0;
     }
 
