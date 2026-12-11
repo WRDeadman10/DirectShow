@@ -1,0 +1,58 @@
+name: Build and sign (SignPath Foundation)
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-sign:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup -y --no-progress
+
+      # build.bat compiles LanCamFilter.dll, LanCamMfSource.dll, lancam-setup.exe and the Inno Setup installer.
+      - name: Build driver and installer
+        shell: cmd
+        run: build.bat
+
+      - name: Locate installer
+        id: locate
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem -Recurse -Filter 'lan-camera-setupv*.exe' | Select-Object -First 1
+          if (-not $installer) { throw 'Installer not found' }
+          New-Item -ItemType Directory -Force unsigned | Out-Null
+          Copy-Item $installer.FullName unsigned\
+
+      - name: Upload unsigned installer
+        id: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: vcam-installer-unsigned
+          path: unsigned/*.exe
+
+      - name: Sign installer with SignPath
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: directshow
+          signing-policy-slug: release-signing
+          artifact-configuration-slug: vcam-installer
+          github-artifact-id: ${{ steps.upload.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed
+
+      - name: Publish signed installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: lan-camera-setup-signed
+          path: signed/*.exe
