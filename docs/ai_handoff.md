@@ -1,6 +1,6 @@
 # LAN Phone Camera Driver — AI Handoff
 
-Last updated: 2026-10-13. This repository is the git submodule `vcam/` of LAN Camera Streaming. Read the parent's `AGENTS.md` for agent rules (documentation rules are its section 16; for C++ here, match the existing style: 4-space indent, K&R braces, no CRT-dependent features that need a redistributable). Parent docs: `../docs/architecture.md` §12 and ADR-021 to ADR-024.
+Last updated: 2026-12-25. This repository is the git submodule `vcam/` of LAN Camera Streaming. Read the parent's `AGENTS.md` for agent rules (documentation rules are its section 16; for C++ here, match the existing style: 4-space indent, K&R braces, no CRT-dependent features that need a redistributable). Parent docs: `../docs/architecture.md` §12 and ADR-021 to ADR-024.
 
 ## Current status
 
@@ -44,6 +44,7 @@ Install on a clean Windows 11 VM through the wizard, open the Windows Camera app
 
 ## Change log (newest first)
 
+- **2026-12-25** — DirectShow filter: frames are delivered at 30 fps (was about 21: a fixed 33 ms wait plus the work per frame), and the last picture is kept until a new one arrives (it showed color bars in between). Checked with an isolated program that feeds shared memory at 16 fps: 30.0 fps, 0 color-bar frames (before: 21.3 fps, 27 of 107). Not checked: an installed build in OBS or Unity.
 - **2026-10-13** — Inno Setup installer; `--uninstall`; no self-copy; static runtime (`/MT`); `MFCreateVirtualCamera` looked up in `mfsensorgroup.dll`; honest setup summary with a "listed by Windows" check; preflight for missing DLLs.
 - **2026-10-12** — Media Foundation camera (`LanCamMfSource.dll`), `IMFActivate` factory, ProgramData session, logs, registration through `HKEY_CLASSES_ROOT`, rename-aside for in-use DLLs; DirectShow output flipped and letterboxed; setup manifest changed to `asInvoker`, Camera app no longer launched on `lancam://`.
 - **2026-10-12** — First version: DirectShow filter, MJPEG decoder, `lancam://` handler, shared-memory bridge (unused).

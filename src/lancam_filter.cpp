@@ -516,8 +516,9 @@ static void DrawStandbySlate(BYTE* dst, int w, int h, size_t stride) {
 }
 
 void LanCamPin::StreamLoop() {
+    const ULONGLONG framesPerSecond = 30;
     REFERENCE_TIME rtStart = 0;
-    const REFERENCE_TIME rtFrameDuration = 10000000 / 30; // 30 FPS
+    const REFERENCE_TIME rtFrameDuration = 10000000 / framesPerSecond;
 
     std::vector<BYTE> rgbBuffer;
     int frameW = 1280;
@@ -534,7 +535,23 @@ void LanCamPin::StreamLoop() {
     }
     const size_t outStride = (size_t)((outW * 3 + 3) & ~3);
 
-    while (m_bStreaming && WaitForSingleObject(m_hStopEvent, 33) == WAIT_TIMEOUT) {
+    std::vector<BYTE> lastPicture; // converted to the pin's format
+    ULONGLONG lastShmFrameIdx = 0;
+    ULONGLONG lastShmTimeMs = 0;
+    ULONGLONG clockStartMs = GetTickCount64();
+    ULONGLONG framesSinceStart = 0;
+
+    while (m_bStreaming) {
+        // Wait until the frame is due. A fixed 33 ms wait comes on top of the time the work takes, which made about 20 fps.
+        ++framesSinceStart;
+        ULONGLONG dueMs = clockStartMs + framesSinceStart * 1000 / framesPerSecond;
+        const ULONGLONG nowMs = GetTickCount64();
+        if (nowMs > dueMs + 500) {
+            clockStartMs = nowMs; // the app held us up (or the PC slept): do not rush to catch up
+            framesSinceStart = 0;
+            dueMs = nowMs;
+        }
+        if (WaitForSingleObject(m_hStopEvent, dueMs > nowMs ? (DWORD)(dueMs - nowMs) : 0) != WAIT_TIMEOUT) break;
         if (!m_pAllocator || !m_pMemInputPin) continue;
 
         IMediaSample* pSample = NULL;
@@ -546,23 +563,29 @@ void LanCamPin::StreamLoop() {
         long cbBuffer = pSample->GetSize();
 
         if (pBuffer && cbBuffer > 0) {
-            static ULONGLONG lastShmFrameIdx = 0;
             // 1. Prioritize WebRTC Shared Memory Bridge (pure P2P WebRTC from browser)
             bool hasFrame = m_pFilter->GetShmReader().ReadLatestFrame(rgbBuffer, frameW, frameH, lastShmFrameIdx);
-
-            // 2. Decode from local WebRTC bridge stream if shared memory is inactive
-            if (!hasFrame) {
+            if (hasFrame) {
+                lastShmTimeMs = GetTickCount64();
+            } else if (GetTickCount64() - lastShmTimeMs > 2000ULL) {
+                // 2. Decode from the server's stream only once shared memory is silent. "No new frame yet" is normal between
+                // two frames; switching sources then made the picture flicker between the video and the standby image.
                 hasFrame = m_pFilter->GetDecoder().GetLatestFrameRgb24(rgbBuffer, frameW, frameH);
             }
 
             const size_t outBytes = outStride * (size_t)outH;
-            const size_t srcStride = (hasFrame && frameH > 0) ? rgbBuffer.size() / (size_t)frameH : 0;
-            if (hasFrame && frameW > 0 && frameH > 0 && srcStride >= (size_t)frameW * 3 && (size_t)cbBuffer >= outBytes) {
-                BlitTopDownToBottomUp(rgbBuffer.data(), frameW, frameH, srcStride, pBuffer, outW, outH, outStride);
-                pSample->SetActualDataLength((long)outBytes);
-            } else {
-                // Render Standby Color Bars test pattern while waiting for stream
-                DrawStandbySlate(pBuffer, outW, outH, outStride);
+            if ((size_t)cbBuffer >= outBytes) {
+                const size_t srcStride = (hasFrame && frameH > 0) ? rgbBuffer.size() / (size_t)frameH : 0;
+                if (hasFrame && frameW > 0 && frameH > 0 && srcStride >= (size_t)frameW * 3) {
+                    lastPicture.resize(outBytes);
+                    BlitTopDownToBottomUp(rgbBuffer.data(), frameW, frameH, srcStride, lastPicture.data(), outW, outH, outStride);
+                }
+                if (lastPicture.empty()) {
+                    // Render Standby Color Bars test pattern while waiting for stream
+                    DrawStandbySlate(pBuffer, outW, outH, outStride);
+                } else {
+                    CopyMemory(pBuffer, lastPicture.data(), outBytes);
+                }
                 pSample->SetActualDataLength((long)outBytes);
             }
 
