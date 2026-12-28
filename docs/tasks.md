@@ -38,6 +38,11 @@ Checked items were tested on the development PC (Windows 11, build 26200) unless
 - [ ] Windows 10 and N-edition behavior.
 - [ ] Code-sign the installer and DLLs.
 
+## T6 — Automatic update (DEC-009)
+
+- [x] Updater, scheduled task, waiting while a camera is in use, files-only installation.
+- [ ] Real update on Windows 10 and Windows 11; the camera must still be listed afterwards.
+
 ## T5 — Open decisions and cleanup
 
 - [ ] Shared-memory bridge (`shm_bridge.h`, `--bridge`, reader in the filter) is dead code: wire it or delete it (DEC-005).

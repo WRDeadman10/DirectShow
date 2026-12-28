@@ -51,9 +51,18 @@ Filename: "{app}\lancam-setup.exe"; Parameters: "--uninstall --silent"; Flags: r
 
 [UninstallDelete]
 Type: files; Name: "{app}\*.old*"
+Type: filesandordirs; Name: "{app}\update"
 Type: filesandordirs; Name: "{commonappdata}\LanCamera"
 
 [Code]
+// Started by the scheduled task of the installed version (UpdateCamera in lancam_setup.cpp): only the files are replaced.
+function GetInstallParameters(): string;
+begin
+  Result := '--install --silent';
+  if ExpandConstant('{param:AUTOUPDATE|0}') = '1' then
+    Result := Result + ' --files-only';
+end;
+
 // Browsers, Electron apps (Chrome, Claude, VS Code ...) and the Windows Frame Server keep the camera DLLs loaded.
 // Windows lets a loaded DLL be renamed but not overwritten, so move any existing copy aside before Inno copies the
 // new one; the old copy is deleted at the next reboot.
@@ -93,7 +102,7 @@ begin
 
   if CurStep = ssPostInstall then begin
     WizardForm.StatusLabel.Caption := 'Registering the LAN Phone Camera...';
-    if not Exec(AppDir + '\lancam-setup.exe', '--install --silent', AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    if not Exec(AppDir + '\lancam-setup.exe', GetInstallParameters(), AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode) then
       ResultCode := -1;
     if (ResultCode <> 0) and (not WizardSilent) then
       MsgBox('The files were installed, but part of the camera registration failed.' + #13#10 + #13#10 +

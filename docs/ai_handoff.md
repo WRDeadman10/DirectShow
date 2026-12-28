@@ -1,6 +1,6 @@
 # LAN Phone Camera Driver — AI Handoff
 
-Last updated: 2026-12-25. This repository is the git submodule `vcam/` of LAN Camera Streaming. Read the parent's `AGENTS.md` for agent rules (documentation rules are its section 16; for C++ here, match the existing style: 4-space indent, K&R braces, no CRT-dependent features that need a redistributable). Parent docs: `../docs/architecture.md` §12 and ADR-021 to ADR-024.
+Last updated: 2026-12-28. This repository is the git submodule `vcam/` of LAN Camera Streaming. Read the parent's `AGENTS.md` for agent rules (documentation rules are its section 16; for C++ here, match the existing style: 4-space indent, K&R braces, no CRT-dependent features that need a redistributable). Parent docs: `../docs/architecture.md` §12 and ADR-021 to ADR-024.
 
 ## Current status
 
@@ -8,6 +8,8 @@ Last updated: 2026-12-25. This repository is the git submodule `vcam/` of LAN Ca
 - `lancam-setup.exe` does registration, `lancam://` handling and uninstall; `lan-camera-setupv<version>.exe` (Inno Setup) wraps it. Silent install, uninstall and reinstall verified; exit code 0 and log `directshow=1 mf=0x0 listed=1`.
 - The shared-memory bridge is dead code (DEC-005).
 - Not verified: clean machine/VM, the visible wizard, the Windows Camera app window itself, Teams/Zoom/Unity, a real phone, Windows 10, N editions, antivirus/SmartScreen behavior.
+
+- Automatic update through a scheduled task (DEC-009): built and tested against a local release server, not yet with a real installation. Next: the open item of T6.
 
 ## Read before implementation
 

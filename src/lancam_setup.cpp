@@ -11,6 +11,7 @@
 #include <mfvirtualcamera.h>
 #include "../include/config_manager.h"
 #include "../include/shm_bridge.h"
+#include "../include/release_updater.h"
 
 #pragma comment(lib, "ws2_32.lib")
 bool ParseUriAndSaveSession(const std::wstring& uri) {
@@ -393,6 +394,172 @@ static bool CopyFileWithRetry(const std::wstring& from, const std::wstring& to) 
     return false;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Automatic update. The camera itself is a DLL inside other programs, so a scheduled task looks for new releases: after
+// sign-in, every few hours, and when "Set as Webcam" starts this program.
+// ---------------------------------------------------------------------------------------------
+static const wchar_t kUpdateTaskName[] = L"LAN Phone Camera Update";
+
+static bool RunSchedulerCommand(const std::wstring& parameters, bool waitForResult) {
+    wchar_t systemDir[MAX_PATH] = {};
+    GetSystemDirectoryW(systemDir, MAX_PATH);
+    const std::wstring program = std::wstring(systemDir) + L"\\schtasks.exe";
+    std::wstring commandLine = L"\"" + program + L"\" " + parameters;
+
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+    if (!CreateProcessW(program.c_str(), &commandLine[0], NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        return false;
+    }
+    DWORD exitCode = 0;
+    if (waitForResult) {
+        WaitForSingleObject(pi.hProcess, 30000);
+        GetExitCodeProcess(pi.hProcess, &exitCode);
+    }
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    return exitCode == 0;
+}
+
+// The task runs as SYSTEM, so an update needs no administrator prompt. Its security descriptor lets signed-in users start
+// it, but not change it.
+static std::wstring BuildUpdateTaskXml(const std::wstring& exePath) {
+    return L"<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n"
+        L"<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">"
+        L"<RegistrationInfo><Author>LAN Camera Streaming</Author>"
+        L"<Description>Installs new releases of the LAN Phone Camera.</Description>"
+        L"<SecurityDescriptor>D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;IU)</SecurityDescriptor></RegistrationInfo>"
+        L"<Triggers><LogonTrigger><Repetition><Interval>PT6H</Interval></Repetition><Delay>PT2M</Delay></LogonTrigger></Triggers>"
+        L"<Principals><Principal id=\"Author\"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>"
+        L"<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"
+        L"<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"
+        L"<RunOnlyIfNetworkAvailable>true</RunOnlyIfNetworkAvailable><ExecutionTimeLimit>PT1H</ExecutionTimeLimit></Settings>"
+        L"<Actions Context=\"Author\"><Exec><Command>" + exePath + L"</Command><Arguments>--update</Arguments></Exec></Actions></Task>";
+}
+
+static void CreateUpdateTask(const std::wstring& exePath) {
+    const std::wstring xmlPath = exePath.substr(0, exePath.find_last_of(L'\\')) + L"\\update-task.xml";
+    const std::wstring xml = BuildUpdateTaskXml(exePath);
+    HANDLE file = CreateFileW(xmlPath.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) {
+        SetupLog(L"update: could not write the task definition (%lu)", GetLastError());
+        return;
+    }
+    const WORD bom = 0xFEFF;
+    DWORD written = 0;
+    WriteFile(file, &bom, sizeof(bom), &written, NULL);
+    WriteFile(file, xml.data(), (DWORD)(xml.size() * sizeof(wchar_t)), &written, NULL);
+    CloseHandle(file);
+    const bool ok = RunSchedulerCommand(std::wstring(L"/Create /F /TN \"") + kUpdateTaskName + L"\" /XML \"" + xmlPath + L"\"", true);
+    DeleteFileW(xmlPath.c_str());
+    SetupLog(L"update: scheduled task %s", ok ? L"created" : L"could not be created");
+}
+
+static void RemoveUpdateTask() {
+    RunSchedulerCommand(std::wstring(L"/Delete /F /TN \"") + kUpdateTaskName + L"\"", true);
+}
+
+// Windows notes for every program when it stopped using a camera; 0 means that it still does.
+static bool HasOpenCameraSession(HKEY root, const std::wstring& keyPath) {
+    HKEY key = NULL;
+    if (RegOpenKeyExW(root, keyPath.c_str(), 0, KEY_READ, &key) != ERROR_SUCCESS) {
+        return false;
+    }
+    bool isOpen = false;
+    wchar_t name[512];
+    for (DWORD index = 0; !isOpen; ++index) {
+        DWORD length = _countof(name);
+        if (RegEnumKeyExW(key, index, name, &length, NULL, NULL, NULL, NULL) != ERROR_SUCCESS) {
+            break;
+        }
+        if (wcscmp(name, L"NonPackaged") == 0) {
+            isOpen = HasOpenCameraSession(root, keyPath + L"\\NonPackaged");
+            continue;
+        }
+        ULONGLONG started = 0;
+        ULONGLONG stopped = 0;
+        DWORD size = sizeof(started);
+        const bool hasStart = RegGetValueW(key, name, L"LastUsedTimeStart", RRF_RT_REG_QWORD, NULL, &started, &size) == ERROR_SUCCESS;
+        size = sizeof(stopped);
+        const bool hasStop = RegGetValueW(key, name, L"LastUsedTimeStop", RRF_RT_REG_QWORD, NULL, &stopped, &size) == ERROR_SUCCESS;
+        isOpen = hasStart && hasStop && started != 0 && stopped == 0;
+    }
+    RegCloseKey(key);
+    return isOpen;
+}
+
+static bool IsFrameServerRunning() {
+    SC_HANDLE manager = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    if (!manager) {
+        return false;
+    }
+    bool isRunning = false;
+    SC_HANDLE service = OpenServiceW(manager, L"FrameServer", SERVICE_QUERY_STATUS);
+    if (service) {
+        SERVICE_STATUS status = {};
+        isRunning = QueryServiceStatus(service, &status) && status.dwCurrentState != SERVICE_STOPPED;
+        CloseServiceHandle(service);
+    }
+    CloseServiceHandle(manager);
+    return isRunning;
+}
+
+// The installer stops the Frame Server, which would interrupt every camera of this PC, for example in a video call. The
+// note of a program that crashed stays open, therefore the Frame Server has to be running as well.
+static bool IsAnyCameraInUse() {
+    if (!IsFrameServerRunning()) {
+        return false;
+    }
+    const std::wstring store = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\webcam";
+    if (HasOpenCameraSession(HKEY_LOCAL_MACHINE, store)) {
+        return true;
+    }
+    wchar_t sid[256];
+    for (DWORD index = 0;; ++index) {
+        DWORD length = _countof(sid);
+        if (RegEnumKeyExW(HKEY_USERS, index, sid, &length, NULL, NULL, NULL, NULL) != ERROR_SUCCESS) {
+            return false;
+        }
+        if (HasOpenCameraSession(HKEY_USERS, std::wstring(sid) + L"\\" + store)) {
+            return true;
+        }
+    }
+}
+
+static int UpdateCamera(const std::wstring& exeDir) {
+    wchar_t installedVersion[64] = {};
+    DWORD size = sizeof(installedVersion);
+    // Written by the installer (AppId in installer/lan-camera.iss)
+    RegGetValueW(HKEY_LOCAL_MACHINE,
+                 L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{7E4C2A15-3B8D-4F6A-9C21-5D0E8A1B6F73}_is1",
+                 L"DisplayVersion", RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, NULL, installedVersion, &size);
+
+    ReleaseUpdate::Source source;
+    source.repository = L"WRDeadman10/DirectShow";
+    source.assetName = L"lan-camera-setupv{version}.exe";
+    source.productName = L"LAN Phone Camera";
+    source.currentVersion = installedVersion;
+    source.registryKey = L"SOFTWARE\\LanCamera";
+    source.workDirectory = exeDir + L"\\update"; // in Program Files
+    source.installerArguments = L"/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /AUTOUPDATE=1";
+
+    DeleteFileW(ReleaseUpdate::GetInstallerPath(source).c_str());
+    const ReleaseUpdate::Result result = ReleaseUpdate::Run(source, []() {
+        for (int attempt = 0; attempt < 80; ++attempt) { // 40 minutes; the next run of the task tries again
+            if (!IsAnyCameraInUse()) {
+                return true;
+            }
+            Sleep(30000);
+        }
+        return false;
+    });
+    ReleaseUpdate::WriteLog(source, ReleaseUpdate::Describe(result));
+    return 0;
+}
+
 // Removes everything RegisterProtocolAndFilter and InstallMfVirtualCamera created. Files are deleted by the
 // Inno Setup uninstaller afterwards. Needs an elevated process.
 static int UninstallCamera() {
@@ -427,6 +594,9 @@ static int UninstallCamera() {
     }
     if (haveHkcu) RegCloseKey(hkcuClasses);
 
+    RemoveUpdateTask();
+    RegDeleteKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\LanCamera", KEY_WOW64_64KEY, 0); // state of the updater
+
     // Let the Frame Server release the DLLs so the uninstaller can delete them
     _wsystem(L"net stop FrameServer >nul 2>&1");
     SetupLog(L"uninstall: done");
@@ -437,7 +607,9 @@ static HRESULT g_mfInstallResult = E_FAIL;
 static int g_dsRegisterResult = -1;
 static bool g_mfDllFound = false;
 
-void RegisterProtocolAndFilter(const std::wstring& exePath, const std::wstring& dllPath) {
+// isUpdate: only the files changed. The Windows camera is registered for the whole PC and finds the new file by itself;
+// removing and creating it again could leave the PC without the camera.
+void RegisterProtocolAndFilter(const std::wstring& exePath, const std::wstring& dllPath, bool isUpdate) {
     // The Windows Frame Server keeps LanCamMfSource.dll loaded after a camera app used it, which blocks replacing
     // the file. It restarts on demand, so stop it first (best effort).
     _wsystem(L"net stop FrameServer >nul 2>&1");
@@ -496,10 +668,17 @@ void RegisterProtocolAndFilter(const std::wstring& exePath, const std::wstring& 
                 mfInstalledDll = destMf;
             }
         }
-        g_mfInstallResult = InstallMfVirtualCamera(mfInstalledDll);
+        if (isUpdate) {
+            RegisterMfSourceClass(mfInstalledDll);
+            g_mfInstallResult = S_OK;
+        } else {
+            g_mfInstallResult = InstallMfVirtualCamera(mfInstalledDll);
+        }
     } else {
         SetupLog(L"MF: LanCamMfSource.dll not found next to the installer");
     }
+
+    CreateUpdateTask(installedExePath);
 }
 
 // Background thread listening on 127.0.0.1:7779 for raw WebRTC frames from browser
@@ -658,6 +837,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine
 
     std::wstring cmdLine = pCmdLine ? pCmdLine : L"";
 
+    // --update: started by the scheduled task only. The whole command line is compared, because a web page chooses the
+    // text of a lancam:// link.
+    if (cmdLine == L"--update") {
+        return UpdateCamera(exeDir);
+    }
+
     // --uninstall: remove every registration (used by the Inno Setup uninstaller; needs elevation)
     if (cmdLine.find(L"--uninstall") != std::wstring::npos) {
         if (!IsProcessElevated()) {
@@ -698,6 +883,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine
         // see DirectShow virtual cameras, so it would only report "We can't find your camera".
         ParseUriAndSaveSession(cmdLine);
         EnsureBridgeRunning(szExePath);
+        RunSchedulerCommand(std::wstring(L"/Run /TN \"") + kUpdateTaskName + L"\"", false);
         return 0;
     }
 
@@ -730,7 +916,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine
         return 2;
     }
 
-    RegisterProtocolAndFilter(szExePath, dllPath);
+    RegisterProtocolAndFilter(szExePath, dllPath, cmdLine.find(L"--files-only") != std::wstring::npos);
 
     std::wstring summary;
     const bool mfOk = SUCCEEDED(g_mfInstallResult);

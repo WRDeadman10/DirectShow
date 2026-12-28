@@ -80,6 +80,16 @@ Decisions are numbered DEC-nnn here. The parent project records the same choices
 
 **Consequences:** `*.old*` files can sit in `C:/Program Files/LanCamera` until the next reboot. Applications keep using the old DLL until restarted.
 
+## DEC-009 — A scheduled task installs new releases
+
+**Status:** Accepted (2026-12-28)
+
+**Decision:** `lancam-setup.exe --install` creates the task "LAN Phone Camera Update", which runs `lancam-setup.exe --update` as SYSTEM after sign-in, every 6 hours, and when a `lancam://` link starts the program. `include/release_updater.h` finds, checks and starts the installer with `/AUTOUPDATE=1`; then only the files are replaced and the Windows camera stays registered.
+
+**Reasoning:** The camera is a DLL inside other programs and must not download anything there. A task needs no administrator prompt. The installer stops the Frame Server, so the update waits until no program uses a camera.
+
+**Consequences:** Whoever can publish releases in this repository can run code on these PCs; the releases should be signed. The version of the installer and the tag must be the same. Switch off: `AutoUpdate` = 0 (DWORD) in `HKLM\SOFTWARE\LanCamera`. Log: `update\update.log` in the program folder. Not verified yet: a real update on Windows 10 and 11.
+
 ## Open decisions
 
 - Wire or delete the shared-memory bridge (DEC-005).
